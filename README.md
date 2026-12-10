@@ -1,3 +1,45 @@
+# llama.cpp (DPulse Edition)
+
+> **DPulse Fork**: This fork of `ggml-org/llama.cpp` adds native, backend-agnostic **DPulse** hierarchical autoregressive speculative decoding (`--dpulse-draft` / auto-detected `-md <dpulse.gguf>`) for **`Qwen/Qwen3.5-9B`** across **CUDA, ROCm/HIP, Metal, Vulkan, SYCL, OpenCL, CPU-only (`-ngl 0`), and multi-GPU** in `llama-server`, `llama-cli`, and `llama-speculative-simple`.
+>
+> See **[docs/dpulse.md](docs/dpulse.md)** for full build instructions, cross-GPU benchmarks, mathematical specification, GGUF layout, and engine porting guide.
+
+```mermaid
+flowchart LR
+    T["Target Model<br/>(Frozen Qwen3.5-9B)<br/>h_nextn + Parallel Verify"] -->|"Verified tokens"| EH["EH Fusion<br/>W_eh [e_t || h_{t-1}]"]
+    EH --> WIN["Local Window KV<br/>(W=64, pre-RoPE)"]
+    EH --> CHK["1/4-Rate Chunker (C_enc=4)<br/>-> 1L Coarse GQA<br/>-> Converter (R=4 Prefix KV)"]
+    WIN --> DEC["RecGen Top-Down Decoder<br/>Frozen blk.32 + Slot-Gated LoRA<br/>(j=0: anchor, j>=1: SwiGLU Latent)"]
+    CHK --> DEC
+    DEC -->|"K hidden states<br/>(0 intermediate lm_head)"| LM["1x Batched lm_head<br/>(49K via d2t) + Argmax"]
+    LM -->|"K draft tokens<br/>(O(1) step latency)"| T
+```
+
+### DPulse Quickstart (MTP-Style One-Flag Setup)
+
+```bash
+# 1. One-command auto-detect build (CUDA / ROCm / Metal / Vulkan / CPU)
+./scripts/setup-dpulse.sh          # Linux / macOS
+# .\scripts\setup-dpulse.ps1       # Windows PowerShell
+
+# 2. Run OpenAI-compatible server with ZERO extra speculative flags (auto-detects DPulse & defaults to optimal K=2)
+./build/bin/llama-server -m /path/to/Qwen3.5-9B-Q4_K_M.gguf -md /path/to/dpulse-qwen3.5-9b-d2t49k-q8_0.gguf -ngl 99
+
+# Or download the adapter directly from Hugging Face (like MTP/DFlash):
+./build/bin/llama-server -m /path/to/Qwen3.5-9B-Q4_K_M.gguf --spec-draft-hf Kinoyu-ai/DPulse -ngl 99
+
+# Or place dpulse-*.gguf in the same directory as the model and pass only:
+./build/bin/llama-server -m /path/to/Qwen3.5-9B-Q4_K_M.gguf --spec-type draft-dpulse -ngl 99
+```
+
+| GPU / Native Backend | Base | Native MTP `K=2` | **DPulse `K=2`** | Long 4K (`DPulse`) | Long 8K (`DPulse`) | Step (`ms`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1x Tesla V100 16GB (CUDA)** *(Val32 / Long)* | 94.45 | 128.80 | **133.56 t/s** *(113.9% MTP)* | **135.82 t/s** *(114.8%)* | **120.35 t/s** *(104.8%)* | 2.34–2.39 |
+| **1x RTX 3060 Ti 8GB (CUDA)** | 66.83 | 107.01 | **112.28 t/s** *(113.1% MTP)* | **124.43 t/s** *(120.9%)* | **106.67 t/s** *(110.5%)* | 2.89–3.00 |
+| **1x RX 9060 XT 16GB (ROCm)** | 47.02 | 68.09 | **66.91 t/s** *(94.4% MTP)* | **76.15 t/s** *(117.7%)* | **61.02 t/s** *(113.7%)* | 4.81–5.38 |
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
@@ -67,6 +109,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 
 #### Tools
 
+- [DPulse hierarchical speculative decoding](docs/dpulse.md)
 - [cli](tools/cli/README.md)
 - [completion](tools/completion/README.md)
 - [server](tools/server/README.md)

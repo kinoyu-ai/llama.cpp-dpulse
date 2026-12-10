@@ -1205,6 +1205,127 @@ extern "C" {
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+    //
+    // DPulse hierarchical speculative draft API (GGML backend-agnostic;
+    // reuses target model's frozen tok_embd, MTP/NextN full-attention block, output_norm, and output weights).
+    //
+    struct llama_dpulse_coarse_layer_weights {
+        struct ggml_tensor * attn_norm;
+        struct ggml_tensor * wq;
+        struct ggml_tensor * wk;
+        struct ggml_tensor * wv;
+        struct ggml_tensor * wo;
+        struct ggml_tensor * q_norm;
+        struct ggml_tensor * k_norm;
+        struct ggml_tensor * ffn_norm;
+        struct ggml_tensor * w_gate;
+        struct ggml_tensor * w_up;
+        struct ggml_tensor * w_down;
+    };
+
+    struct llama_dpulse_params {
+        int32_t d_model;
+        int32_t n_heads;
+        int32_t n_kv_heads;
+        int32_t head_dim;
+        int32_t n_rot;
+        float   target_rope_theta;
+
+        int32_t d_coarse;
+        int32_t coarse_heads;
+        int32_t coarse_kv_heads;
+        int32_t coarse_head_dim;
+        int32_t n_coarse_layers;
+        int32_t chunk_size_enc;
+        int32_t prefix_len;
+        int32_t local_win;
+        float   coarse_rope_theta;
+
+        int32_t max_draft_k;
+        float   rms_norm_eps;
+
+        struct ggml_tensor * eh_down_norm;
+        struct ggml_tensor * eh_down;
+        struct ggml_tensor * chunker_proj;
+        struct ggml_tensor * chunker_norm;
+        struct ggml_tensor * coarse_init;
+        struct llama_dpulse_coarse_layer_weights coarse_layers[4];
+
+        struct ggml_tensor * conv_in_norm;
+        struct ggml_tensor * conv_proj;
+        struct ggml_tensor * conv_out_norm;
+        const float        * coarse_attn_bias_host;
+
+        struct ggml_tensor * lat_in_norm;
+        struct ggml_tensor * lat_gate;
+        struct ggml_tensor * lat_up;
+        struct ggml_tensor * lat_down;
+        struct ggml_tensor * lat_slot_emb;
+        struct ggml_tensor * eh_slot_bias;
+
+        struct ggml_tensor * lora_q_down;
+        struct ggml_tensor * lora_q_up;
+        struct ggml_tensor * lora_k_down;
+        struct ggml_tensor * lora_k_up;
+        struct ggml_tensor * lora_v_down;
+        struct ggml_tensor * lora_v_up;
+        struct ggml_tensor * lora_o_down;
+        struct ggml_tensor * lora_o_up;
+        struct ggml_tensor * lora_gate_down;
+        struct ggml_tensor * lora_gate_up;
+        struct ggml_tensor * lora_up_down;
+        struct ggml_tensor * lora_up_up;
+        struct ggml_tensor * lora_down_down;
+        struct ggml_tensor * lora_down_up;
+        const float        * lora_slot_gate_host;
+
+        struct ggml_tensor * d2t;
+        const int32_t      * d2t_host;
+        int32_t              d2t_size;
+    };
+
+    // Return the primary ggml_backend_t where the target model's output / NextN weights reside
+    // (works across CUDA, ROCm, Metal, Vulkan, SYCL, OpenCL, and CPU).
+    LLAMA_API ggml_backend_t llama_dpulse_target_backend(const struct llama_context * ctx_tgt);
+
+    LLAMA_API bool llama_dpulse_reset(
+            struct llama_context             * ctx_tgt,
+            const struct llama_dpulse_params * params,
+            llama_seq_id                       seq_id);
+
+    LLAMA_API bool llama_dpulse_ingest(
+            struct llama_context             * ctx_tgt,
+            const struct llama_dpulse_params * params,
+            llama_seq_id                       seq_id,
+            int32_t                            row0,
+            int32_t                            n_rows,
+            const llama_token                * tokens);
+
+    LLAMA_API int32_t llama_dpulse_draft(
+            struct llama_context             * ctx_tgt,
+            const struct llama_dpulse_params * params,
+            llama_seq_id                       seq_id,
+            llama_token                        anchor_tok,
+            int32_t                            n_draft,
+            float                              p_min,
+            llama_token                      * out_tokens,
+            float                            * out_probs);
+
+    LLAMA_API int32_t llama_dpulse_step(
+            struct llama_context             * ctx_tgt,
+            const struct llama_dpulse_params * params,
+            llama_seq_id                       seq_id,
+            int32_t                            ingest_row0,
+            int32_t                            ingest_n_rows,
+            const llama_token                * ingest_tokens,
+            llama_token                        anchor_tok,
+            int32_t                            n_draft,
+            float                              p_min,
+            llama_token                      * out_tokens,
+            float                            * out_probs);
+
+    LLAMA_API void llama_dpulse_free(struct llama_context * ctx_tgt);
+
     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);

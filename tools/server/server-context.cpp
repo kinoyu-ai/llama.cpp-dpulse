@@ -21,6 +21,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "speculative-dpulse.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1249,7 +1250,12 @@ private:
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
-        const bool has_draft = params.speculative.has_dft();
+        const bool spec_dpulse = std::find(params_base.speculative.types.begin(),
+                                           params_base.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE) != params_base.speculative.types.end() ||
+                                 !params_base.speculative.draft.dpulse_draft_path.empty() ||
+                                 dpulse_is_gguf_adapter(params_base.speculative.draft.mparams.path);
+        const bool has_draft = params.speculative.has_dft() && !spec_dpulse;
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
@@ -1398,6 +1404,10 @@ private:
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
+        }
+
+        if (spec_dpulse) {
+            params_base.speculative.draft.ctx_tgt = ctx_tgt;
         }
 
         if (has_mmproj) {

@@ -734,6 +734,41 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             task.on_done();
         }
     }
+
+    // Re-infer speculative type from downloaded draft GGUF (e.g. --spec-draft-hf Kinoyu-ai/DPulse)
+    if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
+        const auto types_gguf = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
+        if (!types_gguf.empty()) {
+            params.speculative.types = types_gguf;
+        }
+    }
+
+    // Auto-discover sibling dpulse*.gguf next to the target model when --spec-type draft-dpulse is requested without an explicit path
+    const bool wants_dpulse = std::find(params.speculative.types.begin(),
+                                        params.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE) != params.speculative.types.end();
+    if (wants_dpulse && params.speculative.draft.dpulse_draft_path.empty() && params.speculative.draft.mparams.path.empty() && !params.model.path.empty()) {
+        std::error_code ec;
+        const auto model_dir = std::filesystem::path(params.model.path).parent_path();
+        if (!model_dir.empty() && std::filesystem::is_directory(model_dir, ec)) {
+            std::vector<std::filesystem::path> candidates;
+            for (const auto & entry : std::filesystem::directory_iterator(model_dir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                std::string fname = entry.path().filename().string();
+                std::string fl = fname;
+                std::transform(fl.begin(), fl.end(), fl.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (fl.rfind("dpulse", 0) == 0 && fl.size() > 5 && fl.substr(fl.size() - 5) == ".gguf") {
+                    candidates.push_back(entry.path());
+                }
+            }
+            std::sort(candidates.begin(), candidates.end());
+            if (!candidates.empty()) {
+                params.speculative.draft.dpulse_draft_path = candidates.front().string();
+                LOG_INF("%s: auto-discovered DPulse adapter '%s' alongside target model\n",
+                        __func__, params.speculative.draft.dpulse_draft_path.c_str());
+            }
+        }
+    }
 }
 
 //
@@ -4226,6 +4261,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4352,6 +4388,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.mparams.hf_file = value; // will be used if --spec-draft-hf is set
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
+    add_opt(common_arg(
+        {"--dpulse-draft"}, "FNAME",
+        "DPulse hierarchical speculative draft adapter GGUF (auto-enables --spec-type draft-dpulse)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.dpulse_draft_path = value;
+            if (std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE) == params.speculative.types.end()) {
+                params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE);
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_DPULSE_DRAFT"));
     add_opt(common_arg(
         {"--spec-type"}, common_speculative_all_types_str(),
         string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",

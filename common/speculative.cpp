@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-dpulse.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -78,6 +79,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"draft-dpulse",   COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -2907,6 +2909,335 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+//
+// DPulse hierarchical top-down parallel speculative draft implementation (GGML backend-agnostic)
+//
+
+struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
+    common_params_speculative_draft params;
+
+    dpulse_gguf_model * dpulse_model  = nullptr;
+    ggml_backend_t      owned_backend = nullptr;
+    llama_dpulse_params dp            = {};
+
+    int32_t draft_n_min = 1;
+    float   draft_p_min = 0.0f;
+
+    std::vector<bool>                     in_decode;
+    std::vector<bool>                     seq_initialized;
+    std::vector<llama_pos>                last_pos;
+    std::vector<int32_t>                  pending_row0;
+    std::vector<std::vector<llama_token>> pending_tokens;
+    std::vector<int32_t>                  pending_commit_n;
+
+    int64_t dp_t_ingest_us = 0;
+    int64_t dp_t_draft_us  = 0;
+    int64_t n_ingests      = 0;
+    int64_t n_drafts       = 0;
+    int64_t n_tok_emit     = 0;
+
+    static void bind_coarse(llama_dpulse_coarse_layer_weights & dst, const dpulse_coarse_layer_tensors & src) {
+        dst.attn_norm = src.attn_norm;
+        dst.wq        = src.wq;
+        dst.wk        = src.wk;
+        dst.wv        = src.wv;
+        dst.wo        = src.wo;
+        dst.q_norm    = src.q_norm;
+        dst.k_norm    = src.k_norm;
+        dst.ffn_norm  = src.ffn_norm;
+        dst.w_gate    = src.w_gate;
+        dst.w_up      = src.w_up;
+        dst.w_down    = src.w_down;
+    }
+
+    common_speculative_impl_draft_dpulse(const common_params_speculative & spec_params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE, n_seq, spec_params.draft.n_max)
+        , params(spec_params.draft)
+        , draft_n_min(spec_params.draft.n_min)
+        , draft_p_min(spec_params.draft.p_min)
+        , in_decode(n_seq, false)
+        , seq_initialized(n_seq, false)
+        , last_pos(n_seq, -1)
+        , pending_row0(n_seq, 0)
+        , pending_tokens(n_seq)
+        , pending_commit_n(n_seq, 0) {
+        SPC_INF("%s", "initializing speculative implementation 'draft-dpulse'\n");
+
+        const std::string adapter_path = !params.dpulse_draft_path.empty()
+            ? params.dpulse_draft_path
+            : params.mparams.path;
+        if (adapter_path.empty()) {
+            throw std::runtime_error("draft-dpulse requires --dpulse-draft <adapter.gguf> (or -md <adapter.gguf>)");
+        }
+
+        // Prefer the exact backend already owned by ctx_tgt (CUDA, ROCm, Metal, Vulkan, SYCL, OpenCL, or CPU)
+        // to avoid duplicate device contexts and guarantee same-device placement under --device / --main-gpu / -ngl 0.
+        ggml_backend_t backend = params.ctx_tgt ? llama_dpulse_target_backend(params.ctx_tgt) : nullptr;
+        if (backend == nullptr) {
+            ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (dev == nullptr) {
+                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+            }
+            if (dev != nullptr) {
+                owned_backend = ggml_backend_dev_init(dev, nullptr);
+                backend = owned_backend;
+            }
+        }
+
+        std::string err;
+        dpulse_model = dpulse_gguf_load(adapter_path, backend, &err);
+        if (!dpulse_model && backend != nullptr) {
+            SPC_WRN("DPulse backend load on '%s' failed (%s), falling back to CPU backend\n",
+                    ggml_backend_name(backend), err.c_str());
+            if (owned_backend) {
+                ggml_backend_free(owned_backend);
+                owned_backend = nullptr;
+            }
+            dpulse_model = dpulse_gguf_load(adapter_path, nullptr, &err);
+        }
+        if (!dpulse_model) {
+            throw std::runtime_error("failed to load DPulse adapter '" + adapter_path + "': " + err);
+        }
+
+        const auto & hp = dpulse_model->hparams;
+        dp = {};
+        dp.d_model               = hp.d_model;
+        dp.n_heads               = hp.n_heads;
+        dp.n_kv_heads            = hp.n_kv_heads;
+        dp.head_dim              = hp.head_dim;
+        dp.n_rot                 = hp.n_rot;
+        dp.target_rope_theta     = hp.target_rope_theta;
+        dp.d_coarse              = hp.d_coarse;
+        dp.coarse_heads          = hp.coarse_heads;
+        dp.coarse_kv_heads       = hp.coarse_kv_heads;
+        dp.coarse_head_dim       = hp.coarse_head_dim;
+        dp.n_coarse_layers       = hp.n_coarse_layers;
+        dp.chunk_size_enc        = hp.chunk_size_enc;
+        dp.prefix_len            = hp.prefix_len;
+        dp.local_win             = hp.local_win;
+        dp.coarse_rope_theta     = hp.coarse_rope_theta;
+        dp.max_draft_k           = hp.max_draft_k;
+        dp.rms_norm_eps          = hp.rms_norm_eps;
+
+        dp.eh_down_norm          = dpulse_model->eh_down_norm;
+        dp.eh_down               = dpulse_model->eh_down;
+        dp.chunker_proj          = dpulse_model->chunker_proj;
+        dp.chunker_norm          = dpulse_model->chunker_norm;
+        dp.coarse_init           = dpulse_model->coarse_init;
+        for (int32_t l = 0; l < hp.n_coarse_layers && l < 4; ++l) {
+            bind_coarse(dp.coarse_layers[l], dpulse_model->coarse_layers[(size_t) l]);
+        }
+        dp.conv_in_norm          = dpulse_model->conv_in_norm;
+        dp.conv_proj             = dpulse_model->conv_proj;
+        dp.conv_out_norm         = dpulse_model->conv_out_norm;
+        dp.coarse_attn_bias_host = dpulse_model->coarse_attn_bias_host.empty() ? nullptr : dpulse_model->coarse_attn_bias_host.data();
+
+        dp.lat_in_norm           = dpulse_model->lat_in_norm;
+        dp.lat_gate              = dpulse_model->lat_gate;
+        dp.lat_up                = dpulse_model->lat_up;
+        dp.lat_down              = dpulse_model->lat_down;
+        dp.lat_slot_emb          = dpulse_model->lat_slot_emb;
+        dp.eh_slot_bias          = dpulse_model->eh_slot_bias;
+
+        dp.lora_q_down           = dpulse_model->lora_q_down;
+        dp.lora_q_up             = dpulse_model->lora_q_up;
+        dp.lora_k_down           = dpulse_model->lora_k_down;
+        dp.lora_k_up             = dpulse_model->lora_k_up;
+        dp.lora_v_down           = dpulse_model->lora_v_down;
+        dp.lora_v_up             = dpulse_model->lora_v_up;
+        dp.lora_o_down           = dpulse_model->lora_o_down;
+        dp.lora_o_up             = dpulse_model->lora_o_up;
+        dp.lora_gate_down        = dpulse_model->lora_gate_down;
+        dp.lora_gate_up          = dpulse_model->lora_gate_up;
+        dp.lora_up_down          = dpulse_model->lora_up_down;
+        dp.lora_up_up            = dpulse_model->lora_up_up;
+        dp.lora_down_down        = dpulse_model->lora_down_down;
+        dp.lora_down_up          = dpulse_model->lora_down_up;
+        dp.lora_slot_gate_host   = dpulse_model->lora_slot_gate_host.empty() ? nullptr : dpulse_model->lora_slot_gate_host.data();
+
+        dp.d2t                   = dpulse_model->d2t;
+        dp.d2t_host              = dpulse_model->d2t_host.empty() ? nullptr : dpulse_model->d2t_host.data();
+        dp.d2t_size              = (int32_t) dpulse_model->d2t_host.size();
+
+        bool dev_rows = false;
+        if (params.ctx_tgt) {
+            llama_set_embeddings_nextn(params.ctx_tgt, true, false);
+            dev_rows = llama_set_embeddings_nextn_dev(params.ctx_tgt, true);
+        }
+
+        if (!params.n_max_explicit) {
+            // Optimal zero-config default matching Native MTP's K=2 sweet spot
+            this->n_max = std::min<int32_t>(2, hp.max_draft_k);
+            if (this->draft_n_min <= 0) {
+                this->draft_n_min = 1;
+            }
+        } else if (this->n_max <= 0 || this->n_max > hp.max_draft_k) {
+            this->n_max = hp.max_draft_k;
+        }
+
+        SPC_INF("loaded DPulse-v%d adapter '%s' (target=%s, d_coarse=%d, C_enc=%d, R=%d, W=%d, max_k=%d, d2t=%d, backend=%s, h_nextn=%s)\n",
+                hp.version, adapter_path.c_str(), hp.target_model.c_str(), hp.d_coarse,
+                hp.chunk_size_enc, hp.prefix_len, hp.local_win, hp.max_draft_k, dp.d2t_size,
+                ggml_backend_name(dpulse_model->backend), dev_rows ? "device" : "host");
+    }
+
+    ~common_speculative_impl_draft_dpulse() override {
+        if (n_drafts > 0) {
+            SPC_INF("DPulse breakdown (%lld rounds): ingest=%.2f ms (%.3f ms/call, %lld calls), draft=%.2f ms (%.3f ms/round), avg_emit=%.2f tok/round\n",
+                    (long long) n_drafts,
+                    dp_t_ingest_us / 1000.0,
+                    n_ingests > 0 ? (dp_t_ingest_us / 1000.0) / n_ingests : 0.0,
+                    (long long) n_ingests,
+                    dp_t_draft_us / 1000.0,
+                    (dp_t_draft_us / 1000.0) / n_drafts,
+                    (double) n_tok_emit / (double) n_drafts);
+        }
+        if (params.ctx_tgt) {
+            llama_dpulse_free(params.ctx_tgt);
+        }
+        if (dpulse_model) {
+            dpulse_gguf_free(dpulse_model);
+            dpulse_model = nullptr;
+        }
+        if (owned_backend) {
+            ggml_backend_free(owned_backend);
+            owned_backend = nullptr;
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) return;
+        in_decode[seq_id] = true;
+        pending_tokens[seq_id].clear();
+        pending_commit_n[seq_id] = 0;
+    }
+
+    bool process(const common_batch & batch_in) override {
+        if (!dpulse_model || !params.ctx_tgt || batch_in.size() <= 0) return true;
+
+        std::vector<int32_t> s_row0(n_seq, -1);
+        std::vector<llama_pos> s_pos0(n_seq, -1);
+        std::vector<llama_pos> s_pos_end(n_seq, -1);
+        std::vector<std::vector<llama_token>> s_toks(n_seq);
+        const int32_t n_tok = batch_in.size();
+        for (int32_t i = 0; i < n_tok; ++i) {
+            const auto & t = batch_in.tokens[i];
+            const llama_pos p0 = t.pos[0];
+            auto mark = [&](llama_seq_id sid) {
+                if (sid >= 0 && sid < (llama_seq_id) n_seq) {
+                    if (s_row0[sid] < 0) {
+                        s_row0[sid] = i;
+                        s_pos0[sid] = p0;
+                    }
+                    s_pos_end[sid] = p0;
+                    s_toks[sid].push_back(t.id);
+                }
+            };
+            mark(t.seq_id);
+            for (llama_seq_id sid : t.seq_ids_extra) mark(sid);
+        }
+
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            if (s_toks[sid].empty()) continue;
+
+            // Detect new request / slot reset (pos == 0 or rollback to earlier pos) for llama-server & multi-turn CLI
+            const bool is_reset = (s_pos0[sid] == 0 && (seq_initialized[sid] || in_decode[sid])) ||
+                                  (seq_initialized[sid] && s_pos0[sid] >= 0 && last_pos[sid] >= 0 && s_pos0[sid] <= last_pos[sid] && !in_decode[sid]);
+            if (is_reset) {
+                if (!llama_dpulse_reset(params.ctx_tgt, &dp, sid)) {
+                    SPC_ERR("llama_dpulse_reset(reinit) failed for seq_id=%d\n", (int) sid);
+                    return false;
+                }
+                seq_initialized[sid] = true;
+                in_decode[sid] = false;
+                pending_tokens[sid].clear();
+                pending_commit_n[sid] = 0;
+            }
+
+            // Detect multi-turn continuation prefill (larger than a single verify batch or unaccepted prior batch)
+            const bool is_multiturn_prefill = in_decode[sid] &&
+                                              ((int32_t) s_toks[sid].size() > this->n_max + 1 ||
+                                               (!pending_tokens[sid].empty() && pending_commit_n[sid] == 0));
+            if (is_multiturn_prefill) {
+                in_decode[sid] = false;
+                pending_tokens[sid].clear();
+                pending_commit_n[sid] = 0;
+            }
+
+            if (!in_decode[sid]) {
+                if (!seq_initialized[sid]) {
+                    if (!llama_dpulse_reset(params.ctx_tgt, &dp, sid)) {
+                        SPC_ERR("llama_dpulse_reset failed for seq_id=%d\n", (int) sid);
+                        return false;
+                    }
+                    seq_initialized[sid] = true;
+                }
+                const int64_t t0 = ggml_time_us();
+                const bool ok = llama_dpulse_ingest(
+                    params.ctx_tgt, &dp, sid, s_row0[sid], (int32_t) s_toks[sid].size(), s_toks[sid].data());
+                dp_t_ingest_us += ggml_time_us() - t0;
+                n_ingests++;
+                if (!ok) {
+                    SPC_ERR("llama_dpulse_ingest(prefill) failed for seq_id=%d\n", (int) sid);
+                    return false;
+                }
+                last_pos[sid] = s_pos_end[sid];
+            } else {
+                pending_row0[sid]   = s_row0[sid];
+                pending_tokens[sid] = std::move(s_toks[sid]);
+                last_pos[sid]       = s_pos_end[sid];
+            }
+        }
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!dpulse_model || !params.ctx_tgt) return;
+
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            auto & d = dparams[sid];
+            if (!d.drafting || !seq_initialized[sid]) continue;
+
+            int32_t k = this->n_max;
+            if (d.n_max >= 0) k = std::min<int32_t>(k, d.n_max);
+            k = std::min<int32_t>(k, dp.max_draft_k);
+            if (k <= 0) continue;
+
+            const int32_t n_commit = pending_commit_n[sid];
+            const int32_t row0     = pending_row0[sid];
+            const llama_token * ing_toks = (n_commit > 0 && !pending_tokens[sid].empty()) ? pending_tokens[sid].data() : nullptr;
+
+            std::vector<llama_token> drafted((size_t) k, LLAMA_TOKEN_NULL);
+            const int64_t t0 = ggml_time_us();
+            const int32_t n_got = llama_dpulse_step(
+                params.ctx_tgt, &dp, sid, row0, n_commit, ing_toks,
+                d.id_last, k, this->draft_p_min, drafted.data(), nullptr);
+            dp_t_draft_us += ggml_time_us() - t0;
+            n_drafts++;
+            if (n_commit > 0) {
+                pending_commit_n[sid] = 0;
+                pending_tokens[sid].clear();
+                n_ingests++;
+            }
+
+            if (n_got >= this->draft_n_min && n_got > 0) {
+                d.result->assign(drafted.begin(), drafted.begin() + n_got);
+                n_tok_emit += n_got;
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (!dpulse_model || !params.ctx_tgt) return;
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) return;
+        const int32_t avail = (int32_t) pending_tokens[seq_id].size();
+        if (avail <= 0) return;
+
+        const int32_t n_commit = std::min<int32_t>((int32_t) n_accepted + 1, avail);
+        pending_commit_n[seq_id] = n_commit;
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2972,6 +3303,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE:   return "draft-dpulse";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -3025,6 +3357,10 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     }
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    if (arch == "dpulse") {
+        SPC_INF("%s", "auto-detected speculative type 'draft-dpulse' from the draft adapter metadata\n");
+        return { COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE };
+    }
     if (arch != "dflash") {
         const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
 
@@ -3063,6 +3399,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -3265,7 +3602,12 @@ common_speculative_init_result::common_speculative_init_result(
       llama_model * model_tgt,
     llama_context * ctx_tgt) :
     pimpl(new impl{}) {
-    const bool has_draft = params.speculative.has_dft();
+    const bool is_dpulse = std::find(params.speculative.types.begin(),
+                                     params.speculative.types.end(),
+                                     COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE) != params.speculative.types.end() ||
+                           !params.speculative.draft.dpulse_draft_path.empty() ||
+                           dpulse_is_gguf_adapter(params.speculative.draft.mparams.path);
+    const bool has_draft = params.speculative.has_dft() && !is_dpulse;
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -3368,7 +3710,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3385,6 +3727,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE,   !params.draft.dpulse_draft_path.empty() || !params.draft.mparams.path.empty());
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3403,6 +3746,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dpulse>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
