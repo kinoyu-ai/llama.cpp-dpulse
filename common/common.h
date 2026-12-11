@@ -436,7 +436,32 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+        int32_t n_max = std::max(0, draft.n_max);
+        for (const auto t : types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                    n_max = std::max(n_max, (int32_t) ngram_simple.size_m);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                    n_max = std::max(n_max, (int32_t) ngram_map_k.size_m);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                    n_max = std::max(n_max, (int32_t) ngram_map_k4v.size_m);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                    n_max = std::max(n_max, std::max(0, ngram_mod.n_max));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                    n_max = std::max(n_max, (int32_t) 8);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return (uint32_t) n_max;
     }
 };
 

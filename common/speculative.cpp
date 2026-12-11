@@ -217,6 +217,10 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) hybrid composite hooks: flush deferred target-hidden ingest when an earlier speculator wins a round
+    virtual void flush_pending(llama_seq_id /*seq_id*/) {}
+    virtual void set_max_verify_n_max(int32_t /*n*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2922,6 +2926,7 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
 
     int32_t draft_n_min = 1;
     float   draft_p_min = 0.0f;
+    int32_t max_verify_n_max = 0;
 
     std::vector<bool>                     in_decode;
     std::vector<bool>                     seq_initialized;
@@ -3116,6 +3121,7 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
         } else if (this->n_max <= 0 || this->n_max > hp.max_draft_k) {
             this->n_max = hp.max_draft_k;
         }
+        this->max_verify_n_max = this->n_max;
 
         if (params.ctx_tgt) {
             llama_dpulse_warmup(params.ctx_tgt, &dp, this->n_max);
@@ -3203,7 +3209,7 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
 
             // Detect multi-turn continuation prefill (larger than a single verify batch or unaccepted prior batch)
             const bool is_multiturn_prefill = in_decode[sid] &&
-                                              ((int32_t) s_toks[sid].size() > this->n_max + 1 ||
+                                              ((int32_t) s_toks[sid].size() > this->max_verify_n_max + 1 ||
                                                (!pending_tokens[sid].empty() && pending_commit_n[sid] == 0));
             if (is_multiturn_prefill) {
                 in_decode[sid] = false;
@@ -3271,6 +3277,30 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
                 d.result->assign(drafted.begin(), drafted.begin() + n_got);
                 n_tok_emit += n_got;
             }
+        }
+    }
+
+    void set_max_verify_n_max(int32_t n) override {
+        if (n > this->max_verify_n_max) {
+            this->max_verify_n_max = n;
+        }
+    }
+
+    void flush_pending(llama_seq_id sid) override {
+        if (!dpulse_model || !params.ctx_tgt) return;
+        if (sid < 0 || sid >= (llama_seq_id) n_seq || !seq_initialized[sid]) return;
+        const int32_t n_commit = pending_commit_n[sid];
+        if (n_commit <= 0 || pending_tokens[sid].empty()) return;
+
+        const int64_t t0 = ggml_time_us();
+        const bool ok = llama_dpulse_ingest(
+            params.ctx_tgt, &dp, sid, pending_row0[sid], n_commit, pending_tokens[sid].data());
+        dp_t_ingest_us += ggml_time_us() - t0;
+        n_ingests++;
+        pending_commit_n[sid] = 0;
+        pending_tokens[sid].clear();
+        if (!ok) {
+            SPC_ERR("llama_dpulse_ingest(flush_pending) failed for seq_id=%d\n", (int) sid);
         }
     }
 
@@ -3916,6 +3946,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
+    for (auto & impl : result->impls) {
+        impl->set_max_verify_n_max(n_max_effective);
+    }
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
     std::vector<std::string> rates_str;
@@ -4052,6 +4085,14 @@ void common_speculative_draft(common_speculative * spec) {
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
+
+                    // Flush deferred target-hidden ingest for any other speculator (e.g. DPulse)
+                    // before the next target decode overwrites ctx_tgt's hidden buffers.
+                    for (auto & impl_other : spec->impls) {
+                        if (impl_other.get() != impl.get()) {
+                            impl_other->flush_pending(seq_id);
+                        }
+                    }
                 }
             }
 
