@@ -1206,8 +1206,9 @@ extern "C" {
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
     //
-    // DPulse hierarchical speculative draft API (GGML backend-agnostic;
-    // reuses target model's frozen tok_embd, MTP/NextN full-attention block, output_norm, and output weights).
+    // DPulse MTP-free hierarchical speculative draft API (GGML backend-agnostic;
+    // reuses ONLY the original target model's own frozen tok_embd, final full-attention block,
+    // output_norm, and output weights — ZERO MTP / NextN dependency).
     //
     struct llama_dpulse_coarse_layer_weights {
         struct ggml_tensor * attn_norm;
@@ -1224,7 +1225,12 @@ extern "C" {
     };
 
     struct llama_dpulse_params {
+        int32_t version;
+        int32_t target_layer_idx;
+        int32_t n_tap_layers;
+        int32_t tap_layers[4];
         int32_t d_model;
+        int32_t d_fuse;
         int32_t n_heads;
         int32_t n_kv_heads;
         int32_t head_dim;
@@ -1244,6 +1250,29 @@ extern "C" {
         int32_t max_draft_k;
         float   rms_norm_eps;
 
+        // Multi-scale target feature fusion (v3 MTP-free)
+        struct ggml_tensor * fh_norm_0;
+        struct ggml_tensor * fh_norm_1;
+        struct ggml_tensor * fh_norm_h;
+        struct ggml_tensor * fh_norm_res;
+        struct ggml_tensor * fh_w0;
+        struct ggml_tensor * fh_w1;
+        struct ggml_tensor * fh_wh;
+        struct ggml_tensor * fh_up;
+
+        // Learned EH fusion (v3/v4 MTP-free)
+        struct ggml_tensor * eh_enorm;
+        struct ggml_tensor * eh_hnorm;
+        struct ggml_tensor * eh_proj;
+        struct ggml_tensor * eh_skip_e;
+        struct ggml_tensor * eh_skip_h;
+        // Optional nonlinear SwiGLU refinement on EH (v4; fused gu or separate gate/up)
+        struct ggml_tensor * eh_ff_norm;
+        struct ggml_tensor * eh_ff_gate;
+        struct ggml_tensor * eh_ff_up;
+        struct ggml_tensor * eh_ff_gu;
+        struct ggml_tensor * eh_ff_down;
+
         struct ggml_tensor * eh_down_norm;
         struct ggml_tensor * eh_down;
         struct ggml_tensor * chunker_proj;
@@ -1259,10 +1288,12 @@ extern "C" {
         struct ggml_tensor * lat_in_norm;
         struct ggml_tensor * lat_gate;
         struct ggml_tensor * lat_up;
+        struct ggml_tensor * lat_gu;
         struct ggml_tensor * lat_down;
         struct ggml_tensor * lat_slot_emb;
         struct ggml_tensor * eh_slot_bias;
 
+        struct ggml_tensor * lora_qkv_down;
         struct ggml_tensor * lora_q_down;
         struct ggml_tensor * lora_q_up;
         struct ggml_tensor * lora_k_down;
@@ -1278,6 +1309,12 @@ extern "C" {
         struct ggml_tensor * lora_down_down;
         struct ggml_tensor * lora_down_up;
         const float        * lora_slot_gate_host;
+
+        // Parallel SwiGLU FFN Adapter on blk.31 (v4; fused gu or separate gate/up)
+        struct ggml_tensor * ffn_ad_gate;
+        struct ggml_tensor * ffn_ad_up;
+        struct ggml_tensor * ffn_ad_gu;
+        struct ggml_tensor * ffn_ad_down;
 
         struct ggml_tensor * d2t;
         const int32_t      * d2t_host;
@@ -1323,6 +1360,11 @@ extern "C" {
             float                              p_min,
             llama_token                      * out_tokens,
             float                            * out_probs);
+
+    LLAMA_API bool llama_dpulse_warmup(
+            struct llama_context             * ctx_tgt,
+            const struct llama_dpulse_params * params,
+            int32_t                            n_draft);
 
     LLAMA_API void llama_dpulse_free(struct llama_context * ctx_tgt);
 

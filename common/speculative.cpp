@@ -3001,7 +3001,14 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
 
         const auto & hp = dpulse_model->hparams;
         dp = {};
+        dp.version               = hp.version;
+        dp.target_layer_idx      = hp.target_layer_idx;
+        dp.n_tap_layers          = hp.n_tap_layers;
+        for (int32_t i = 0; i < 4; ++i) {
+            dp.tap_layers[i] = hp.tap_layers[i];
+        }
         dp.d_model               = hp.d_model;
+        dp.d_fuse                = hp.d_fuse;
         dp.n_heads               = hp.n_heads;
         dp.n_kv_heads            = hp.n_kv_heads;
         dp.head_dim              = hp.head_dim;
@@ -3019,6 +3026,26 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
         dp.max_draft_k           = hp.max_draft_k;
         dp.rms_norm_eps          = hp.rms_norm_eps;
 
+        dp.fh_norm_0             = dpulse_model->fh_norm_0;
+        dp.fh_norm_1             = dpulse_model->fh_norm_1;
+        dp.fh_norm_h             = dpulse_model->fh_norm_h;
+        dp.fh_norm_res           = dpulse_model->fh_norm_res;
+        dp.fh_w0                 = dpulse_model->fh_w0;
+        dp.fh_w1                 = dpulse_model->fh_w1;
+        dp.fh_wh                 = dpulse_model->fh_wh;
+        dp.fh_up                 = dpulse_model->fh_up;
+
+        dp.eh_enorm              = dpulse_model->eh_enorm;
+        dp.eh_hnorm              = dpulse_model->eh_hnorm;
+        dp.eh_proj               = dpulse_model->eh_proj;
+        dp.eh_skip_e             = dpulse_model->eh_skip_e;
+        dp.eh_skip_h             = dpulse_model->eh_skip_h;
+        dp.eh_ff_norm            = dpulse_model->eh_ff_norm;
+        dp.eh_ff_gate            = dpulse_model->eh_ff_gate;
+        dp.eh_ff_up              = dpulse_model->eh_ff_up;
+        dp.eh_ff_gu              = dpulse_model->eh_ff_gu;
+        dp.eh_ff_down            = dpulse_model->eh_ff_down;
+
         dp.eh_down_norm          = dpulse_model->eh_down_norm;
         dp.eh_down               = dpulse_model->eh_down;
         dp.chunker_proj          = dpulse_model->chunker_proj;
@@ -3035,10 +3062,12 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
         dp.lat_in_norm           = dpulse_model->lat_in_norm;
         dp.lat_gate              = dpulse_model->lat_gate;
         dp.lat_up                = dpulse_model->lat_up;
+        dp.lat_gu                = dpulse_model->lat_gu;
         dp.lat_down              = dpulse_model->lat_down;
         dp.lat_slot_emb          = dpulse_model->lat_slot_emb;
         dp.eh_slot_bias          = dpulse_model->eh_slot_bias;
 
+        dp.lora_qkv_down         = dpulse_model->lora_qkv_down;
         dp.lora_q_down           = dpulse_model->lora_q_down;
         dp.lora_q_up             = dpulse_model->lora_q_up;
         dp.lora_k_down           = dpulse_model->lora_k_down;
@@ -3055,12 +3084,25 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
         dp.lora_down_up          = dpulse_model->lora_down_up;
         dp.lora_slot_gate_host   = dpulse_model->lora_slot_gate_host.empty() ? nullptr : dpulse_model->lora_slot_gate_host.data();
 
+        dp.ffn_ad_gate           = dpulse_model->ffn_ad_gate;
+        dp.ffn_ad_up             = dpulse_model->ffn_ad_up;
+        dp.ffn_ad_gu             = dpulse_model->ffn_ad_gu;
+        dp.ffn_ad_down           = dpulse_model->ffn_ad_down;
+
         dp.d2t                   = dpulse_model->d2t;
         dp.d2t_host              = dpulse_model->d2t_host.empty() ? nullptr : dpulse_model->d2t_host.data();
         dp.d2t_size              = (int32_t) dpulse_model->d2t_host.size();
 
         bool dev_rows = false;
         if (params.ctx_tgt) {
+            if (hp.version >= 3 && hp.n_tap_layers > 0) {
+                for (int32_t i = 0; i < hp.n_tap_layers && i < 4; ++i) {
+                    if (hp.tap_layers[i] >= 0) {
+                        llama_set_embeddings_layer_inp(params.ctx_tgt, (uint32_t) hp.tap_layers[i], true);
+                    }
+                }
+                llama_set_embeddings_layer_inp_dev(params.ctx_tgt, true);
+            }
             llama_set_embeddings_nextn(params.ctx_tgt, true, false);
             dev_rows = llama_set_embeddings_nextn_dev(params.ctx_tgt, true);
         }
@@ -3075,8 +3117,13 @@ struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
             this->n_max = hp.max_draft_k;
         }
 
-        SPC_INF("loaded DPulse-v%d adapter '%s' (target=%s, d_coarse=%d, C_enc=%d, R=%d, W=%d, max_k=%d, d2t=%d, backend=%s, h_nextn=%s)\n",
-                hp.version, adapter_path.c_str(), hp.target_model.c_str(), hp.d_coarse,
+        if (params.ctx_tgt) {
+            llama_dpulse_warmup(params.ctx_tgt, &dp, this->n_max);
+        }
+
+        SPC_INF("loaded DPulse-v%d adapter '%s' (target=%s, MTP-free=%s, blk.%d, d_coarse=%d, C_enc=%d, R=%d, W=%d, max_k=%d, d2t=%d, backend=%s, h_dev=%s)\n",
+                hp.version, adapter_path.c_str(), hp.target_model.c_str(),
+                hp.version >= 3 ? "yes" : "no", hp.target_layer_idx, hp.d_coarse,
                 hp.chunk_size_enc, hp.prefix_len, hp.local_win, hp.max_draft_k, dp.d2t_size,
                 ggml_backend_name(dpulse_model->backend), dev_rows ? "device" : "host");
     }
